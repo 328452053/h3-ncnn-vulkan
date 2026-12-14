@@ -49,7 +49,7 @@ struct AttentionKernels
     std::unique_ptr<ncnn::Pipeline> convert_fp16;
     std::unique_ptr<ncnn::Pipeline> permute;
     std::unique_ptr<ncnn::Pipeline> concat;
-    bool prefer_unpacked = false;
+    bool prefer_native = false;
     bool use_scaled_fp16 = true;
     int unpack_heads = 0;
     int scaled_heads = 0;

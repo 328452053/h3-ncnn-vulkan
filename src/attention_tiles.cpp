@@ -219,6 +219,7 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
             specs[index].f = attention_operand_scale;
 
         AttentionPipelines result;
+        bool retry_segmented = false;
         for (int segmented = 0; segmented <= int(kernels.cache != nullptr); segmented++)
         {
             const uint32_t buffers = (segmented ? 8 : 4) + (precision != AttentionPrecision::BF16);
@@ -238,8 +239,12 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
             pipeline->set_local_size_xyz(threads, 1, 1);
             if (pipeline->local_size_x() != unsigned(threads) || pipeline->local_size_y() != 1 || pipeline->local_size_z() != 1)
                 break;
-            if (pipeline->create(spirv.data(), spirv.size() * sizeof(uint32_t), specs)
-                || pipeline->shader_info().binding_count != int(buffers) || pipeline->shader_info().push_constant_count != int(words))
+            if (pipeline->create(spirv.data(), spirv.size() * sizeof(uint32_t), specs))
+            {
+                retry_segmented = segmented;
+                break;
+            }
+            if (pipeline->shader_info().binding_count != int(buffers) || pipeline->shader_info().push_constant_count != int(words))
                 break;
             (segmented ? result.segmented : result.contiguous) = std::move(pipeline);
         }
@@ -247,8 +252,10 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
             return false;
         result.tile = rows;
         result.threads = threads;
-        pipelines = std::move(result);
-        return true;
+        // keep the first contiguous pipeline while looking for a matching pair
+        if (!retry_segmented || !pipelines.contiguous)
+            pipelines = std::move(result);
+        return !retry_segmented;
     };
     const auto create_layout = [&]()
     {
@@ -258,7 +265,7 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
 
     const uint32_t ops = info.support_subgroup_ops();
     const uint32_t reductions = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-    const uint32_t shuffle = reductions | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+    const uint32_t shuffle = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
     const bool compute_subgroups = info.querySubgroupProperties().supportedStages & VK_SHADER_STAGE_COMPUTE_BIT;
     const bool khr = info.support_VK_KHR_cooperative_matrix();
     const bool spirv_16 = info.queryMaintenance4Features().maintenance4;
@@ -342,7 +349,9 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
             // share unpacked keys across more rows on wide subgroups
             const bool wide_group = pack1 && !tile.reductions && tile.subgroup / tile.n >= 4;
             const bool cache_query = pack1 && !tile.reductions && uint64_t(tile.m) * kDiTHeadWidth <= 64ull * tile.subgroup;
-            const int preferred_p = std::clamp(int(tile.subgroup / tile.n), 1, pack1 ? 2 : 4);
+            // group enough keys to fill the K dimension of PV
+            const uint32_t panels = tile.k / std::gcd(tile.n, tile.k);
+            const int preferred_p = std::min(std::max(tile.subgroup / tile.n, panels), pack1 ? 2u : 4u);
             for (tile.p_n = preferred_p; tile.p_n; tile.p_n /= 2)
             {
                 const bool unroll_v = pack1 && can_unroll_v(tile);
@@ -360,7 +369,7 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
                 }
             }
         }
-        return false;
+        return pipelines.contiguous != nullptr;
     };
     const auto create_scaled_fp16 = [&](const std::vector<CooperativeAttentionTile>& tiles)
     {
@@ -383,7 +392,7 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
                 }
             }
         }
-        return false;
+        return kernels.scaled_fp16.contiguous != nullptr;
     };
 
     const bool cooperative = compute_subgroups && (ops & shuffle) == shuffle && info.support_cooperative_matrix()
@@ -392,13 +401,13 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
         && info.vendor_id() != 0x5143)
     {
         const auto tiles = cooperative_attention_tiles(info, VK_COMPONENT_TYPE_BFLOAT16_KHR);
-        kernels.prefer_unpacked = !tiles.empty() && (!conversions || !matrix_reductions);
         create_bf16(kernels.unpacked, tiles, true);
         if (create_bf16(kernels.direct, tiles, false))
         {
             create_layout();
             return;
         }
+        kernels.prefer_native = !tiles.empty() && !kernels.unpacked.contiguous && (!conversions || !matrix_reductions);
     }
 
     if (cooperative && !kernels.unpacked.contiguous && info.support_fp16_arithmetic()
@@ -422,40 +431,51 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
     const auto compile_portable = [&](const char* const (&shaders)[2], const char* const (&fallback)[2],
                                       int threads, int sg, int rows, std::initializer_list<int> specs)
     {
-        if (!compile(kernels.direct, shaders, threads, sg, rows, specs))
+        AttentionPipelines direct, range;
+        bool ready = compile(direct, shaders, threads, sg, rows, specs);
+        if (!direct.contiguous)
             return false;
-        create_layout();
-        if (kernels.convert_fp16
-            && !compile(kernels.range_fallback, fallback, threads, sg, rows, specs, AttentionPrecision::BF16Fallback))
+        if (kernels.convert_fp16 && !compile(range, fallback, threads, sg, rows, specs, AttentionPrecision::BF16Fallback))
+            ready = false;
+        if (ready || !kernels.direct.contiguous || (range.contiguous && !kernels.range_fallback.contiguous))
         {
-            kernels.convert_fp16.reset();
-            kernels.scaled_fp16 = {};
+            kernels.direct = std::move(direct);
+            kernels.range_fallback = std::move(range);
         }
-        return true;
+        return ready;
     };
     const int sg = info.subgroup_size();
     const bool valid_sg = sg > 0 && sg <= 128 && !(sg & (sg - 1));
     // The subgroup kernel reuses each K/V tile across 32 query rows.
     const size_t sg_shared = 16 * (32 + 32) * 5 + 4 * 32 * (33 + 3);
-    if (valid_sg && supports_subgroup_size(info, sg) && compute_subgroups
+    const bool subgroup = valid_sg && supports_subgroup_size(info, sg) && compute_subgroups
         && (ops & reductions) == reductions && sg_shared <= limits.maxComputeSharedMemorySize
         && info.max_compute_workgroup_subgroups() >= 4
-        && compile_portable(attention_sg_shaders, attention_sg_fallback_shaders, sg * 4, sg, 32, {32, 32, 32, sg, 4, 4}))
-        return;
-    // The shared reduction only needs a power-of-two row width. It can also
-    // run on devices that report no compute subgroup size.
-    int width = valid_sg ? sg : 32;
-    const uint32_t max_threads = std::min(limits.maxComputeWorkGroupInvocations, limits.maxComputeWorkGroupSize[0]);
-    while (width > 1 && uint32_t(width * 4) > max_threads)
-        width /= 2;
-    const int threads = width * 4;
-    for (int rows : {32, 4})
+        && compile_portable(attention_sg_shaders, attention_sg_fallback_shaders, sg * 4, sg, 32, {32, 32, 32, sg, 4, 4});
+    if (!subgroup)
     {
-        const size_t shared = 16 * (rows + 32) * 5 + 4 * rows * (33 + 3) + threads * sizeof(float);
-        if (threads >= rows && shared <= limits.maxComputeSharedMemorySize
-            && compile_portable(attention_shaders, attention_fallback_shaders, threads, 0, rows, {rows, 32, 32, width, 4, 4}))
-            return;
+        // The shared reduction only needs a power-of-two row width. It can also
+        // run on devices that report no compute subgroup size.
+        int width = valid_sg ? sg : 32;
+        const uint32_t max_threads = std::min(limits.maxComputeWorkGroupInvocations, limits.maxComputeWorkGroupSize[0]);
+        while (width > 1 && uint32_t(width * 4) > max_threads)
+            width /= 2;
+        const int threads = width * 4;
+        for (int rows : {32, 4})
+        {
+            const size_t shared = 16 * (rows + 32) * 5 + 4 * rows * (33 + 3) + threads * sizeof(float);
+            if (threads >= rows && shared <= limits.maxComputeSharedMemorySize
+                && compile_portable(attention_shaders, attention_fallback_shaders, threads, 0, rows, {rows, 32, 32, width, 4, 4}))
+                break;
+        }
     }
+    if (!kernels.range_fallback.contiguous)
+    {
+        kernels.convert_fp16.reset();
+        kernels.scaled_fp16 = {};
+    }
+    if (kernels.direct.contiguous || kernels.unpacked.contiguous)
+        create_layout();
 }
 
 bool direct_attention_plane(uint64_t width, uint64_t heads, uint64_t batch, size_t scalar_bytes, unsigned pack)
@@ -643,7 +663,7 @@ bool attention_head_groups(const std::vector<AttentionPlane>& planes, int keys, 
         heads_per_group = attention_tile(planes[0].rows, keys, kDiTHeads, 2, true, true).heads;
     // Reuse steps submit more, smaller attention groups. Keep more heads
     // together when the model memory plan can pay for their conversions.
-    if (limits.unpack_heads == 4 || (limits.scaled_heads == 4 && planes.size() == 8))
+    if (limits.unpack_heads == 4 || limits.scaled_heads == 4)
         heads_per_group = 4;
     else if (planes.size() == 8)
         heads_per_group = std::max(heads_per_group, std::max(limits.unpack_heads, limits.scaled_heads));
