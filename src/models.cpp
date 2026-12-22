@@ -108,6 +108,7 @@ H3ModelSet::H3ModelSet(std::string& error, const std::string& directory, int gpu
 H3ModelSet::~H3ModelSet()
 {
     release();
+    memory_plan_ = {};
     attention_.reset();
     cache_.reset();
     if (gpu_ >= 0)
@@ -116,9 +117,7 @@ H3ModelSet::~H3ModelSet()
 
 void H3ModelSet::set_memory_plan(MemoryPlan plan)
 {
-    attention_->unpack_heads = plan.attention_unpack_heads;
-    attention_->scaled_heads = plan.attention_scaled_heads;
-    attention_->use_scaled_fp16 = plan.scaled_fp16;
+    attention_->config = plan.attention;
     memory_plan_ = std::move(plan);
 }
 
@@ -186,10 +185,7 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
             return nullptr;
 
         // Preserve the live heap limit while recomputing weight placement and workspace.
-        const uint64_t peak = after_upload.device_usage + plan.vram_workspace;
-        const uint64_t deficit = after_upload.device_budget
-            ? peak - std::min(peak, after_upload.device_budget)
-            : plan.vram_workspace - after_upload.vram_available;
+        const uint64_t deficit = plan.vram_workspace - after_upload.vram_available;
         const uint64_t forward = plan.vram_weights + plan.vram_workspace;
         const uint64_t vram = forward - std::min(forward, deficit);
         net.reset();
@@ -234,6 +230,7 @@ std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component compon
     net->opt.use_local_pool_allocator = false;
     if (plan.paged)
     {
+        net->opt.use_mapped_model_loading = bf16 && sizeof(size_t) == 8;
         net->opt.use_weights_in_disk = true;
         net->opt.weight_device_memory_limit = static_cast<size_t>(plan.vram_weight_limit);
         net->opt.weight_host_memory_limit = static_cast<size_t>(plan.host_weight_limit);
@@ -253,16 +250,16 @@ std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component compon
         if (transformer)
         {
             auto* attention = memory_plan_.native_attention ? nullptr : attention_.get();
-            if (attention && !attention->pipeline(false, attention->unpack_heads))
+            if (attention && !attention->pipeline(false, attention->config))
                 attention = nullptr;
-            if (!register_transformer_tiles(*net, attention))
+            if (!register_transformer_tiles(*net, attention, memory_plan_.ffn.get(), memory_plan_.adaln.get()))
             {
                 error = "cannot register transformer tiles";
                 return nullptr;
             }
-            const bool segmented = attention && attention->supports_segmented(attention->unpack_heads, memory_plan_.scaled_fp16);
+            const bool segmented = attention && attention->supports_segmented(attention->config);
             prepare_transformer_graph(error, graph, rough, plan.ffn_rows, plan.ffn_keep_weights, segmented,
-                attention && attention->pack_keys_values(), memory_plan_.scaled_fp16);
+                attention && attention->pack_keys_values(), bool(memory_plan_.adaln));
             if (!error.empty())
                 return nullptr;
         }
@@ -270,6 +267,8 @@ std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component compon
             lora_->add_live_graph(error, component, graph);
         if (!error.empty())
             return nullptr;
+        if (plan.linear_rows)
+            prepare_linear_projections(graph, plan.linear_rows);
         if (rough && !cache_->register_layer(*net))
         {
             error = "cannot register the transformer K/V cache layer";
